@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Camera and grip test</title>
+<style>
+:root{--bg:#101214;--card:#1a1d21;--line:#2c3138;--text:#e8eaed;--dim:#9aa3ad;--acc:#ff8a3d;--ok:#5fd38a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:16px 14px 60px}
+h1{font-size:22px;margin:4px 0 4px}
+h2{font-size:17px;margin:0 0 8px}
+p{margin:6px 0;color:var(--dim);font-size:14px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:14px 0}
+button,select{font:inherit;color:var(--text);background:#262b31;border:1px solid var(--line);border-radius:10px;padding:10px 14px;min-height:44px}
+button.primary{background:var(--acc);border-color:var(--acc);color:#1a1205;font-weight:600}
+button:active{filter:brightness(1.3)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.mono,pre{font:13px/1.4 ui-monospace,Menlo,Consolas,monospace}
+#keylog{min-height:120px;max-height:220px;overflow:auto;background:#0b0d0f;border-radius:8px;padding:8px;white-space:pre-wrap}
+pre{background:#0b0d0f;border-radius:8px;padding:8px;white-space:pre-wrap;word-break:break-word;margin:8px 0 0;max-height:320px;overflow:auto}
+.tag{display:inline-block;padding:2px 8px;border-radius:99px;background:#262b31;font-size:13px}
+.tag.set{background:#1d3a29;color:var(--ok)}
+#stage{position:relative;background:#000;border-radius:10px;overflow:hidden;margin-top:8px}
+#stage video{display:block;width:100%;max-height:60vh;object-fit:contain;background:#000}
+#stage:fullscreen{border-radius:0}
+#stage:fullscreen video{width:100vw;height:100vh;max-height:none}
+#hud{position:absolute;left:8px;top:8px;background:#000a;padding:4px 8px;border-radius:6px;font-size:13px}
+#stage:fullscreen #hud{display:none}
+.zoombtn{flex:1;font-size:22px;touch-action:none;user-select:none}
+input[type=range]{flex:1;min-width:120px}
+.warn{color:#ffb86b}
+</style>
+</head>
+<body>
+<main>
+<h1>Camera and grip test</h1>
+<p>Quick checks before building the Android app. Open this page over https in Chrome on the phone. Run it once without the glasses and once with them connected.</p>
+<p id="secure" class="warn" hidden>This page is not on https, so the camera sections will not work. The button test still does.</p>
+
+<section>
+<h2>1. Grip buttons</h2>
+<p>Tap this box, then press each grip control. Hold the zoom lever for two seconds in each direction. Volume keys never reach a web page, so a control that shows nothing here is probably sending a volume press.</p>
+<div id="keylog" class="mono" tabindex="0">waiting for a button…</div>
+<div class="row">
+<button id="learnIn">Set zoom-in control</button><span id="tagIn" class="tag">not set</span>
+</div>
+<div class="row">
+<button id="learnOut">Set zoom-out control</button><span id="tagOut" class="tag">not set</span>
+</div>
+</section>
+
+<section>
+<h2>2. Lenses the browser can see</h2>
+<p>Opens each camera for a moment and reads what it offers. Takes a few seconds.</p>
+<div class="row"><button id="scan" class="primary">Scan cameras</button><span id="scanState"></span></div>
+<pre id="cams">not scanned yet</pre>
+</section>
+
+<section>
+<h2>3. Preview and smooth zoom</h2>
+<div class="row">
+<select id="camSel"><option value="">Default back camera</option></select>
+<select id="resSel"><option value="1920x1080">1080p</option><option value="3840x2160">4K</option></select>
+<select id="fpsSel"><option>60</option><option>30</option></select>
+</div>
+<div class="row"><button id="start" class="primary">Start preview</button><button id="stop">Stop</button><button id="clean">Clean full screen</button></div>
+<div id="stage"><video id="v" playsinline muted autoplay></video><div id="hud" class="mono">no preview</div></div>
+<div class="row">
+<button class="zoombtn" id="zOut">−</button>
+<button class="zoombtn" id="zIn">+</button>
+</div>
+<div class="row"><span>Zoom speed</span><input id="speed" type="range" min="0.2" max="3" step="0.1" value="1"></div>
+<p>Hold − or +, or the grip controls you set in step 1. In clean full screen, tap the picture to leave.</p>
+<pre id="actual">preview not started</pre>
+</section>
+
+<section>
+<h2>4. Report</h2>
+<p>Copy this and paste it into the chat.</p>
+<div class="row"><button id="copy" class="primary">Copy report</button><span id="copied"></span></div>
+<pre id="report"></pre>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+if (!window.isSecureContext) $('secure').hidden = false;
+
+/* ---------- 1. keys ---------- */
+const keyStats = {};          // id -> {presses, repeats, maxHeld, lastDown}
+const logLines = [];
+let learning = null;          // 'in' | 'out' | null
+const bound = { in: null, out: null };
+let zoomDir = 0;
+
+const keyId = e => `key="${e.key}" code="${e.code}" keyCode=${e.keyCode}`;
+
+function logKey(e, type) {
+  const id = keyId(e);
+  const s = keyStats[id] || (keyStats[id] = { presses: 0, repeats: 0, maxHeld: 0, lastDown: 0 });
+  const now = performance.now();
+  if (type === 'down') {
+    if (e.repeat) s.repeats++;
+    else { s.presses++; s.lastDown = now; }
+    const last = logLines[logLines.length - 1];
+    if (e.repeat && last && last.id === id && last.type === 'repeat') last.n++;
+    else logLines.push({ id, type: e.repeat ? 'repeat' : 'down', n: 1 });
+  } else {
+    const held = s.lastDown ? Math.round(now - s.lastDown) : 0;
+    if (held > s.maxHeld) s.maxHeld = held;
+    logLines.push({ id, type: 'up', held });
+  }
+  while (logLines.length > 14) logLines.shift();
+  $('keylog').textContent = logLines.map(l =>
+    l.type === 'down' ? `DOWN   ${l.id}` :
+    l.type === 'repeat' ? `  repeat x${l.n}` :
+    `UP     ${l.id}  (held ${l.held} ms)`).join('\n');
+  $('keylog').scrollTop = 1e6;
+  renderReport();
+}
+
+function setLearning(which) {
+  learning = which;
+  $('tagIn').textContent = which === 'in' ? 'press it now…' : (bound.in || 'not set');
+  $('tagOut').textContent = which === 'out' ? 'press it now…' : (bound.out || 'not set');
+  $('tagIn').className = 'tag' + (bound.in && which !== 'in' ? ' set' : '');
+  $('tagOut').className = 'tag' + (bound.out && which !== 'out' ? ' set' : '');
+}
+$('learnIn').onclick = e => { e.target.blur(); setLearning('in'); };
+$('learnOut').onclick = e => { e.target.blur(); setLearning('out'); };
+
+addEventListener('keydown', e => {
+  logKey(e, 'down');
+  const id = keyId(e);
+  if (learning) {
+    if (!e.repeat) { bound[learning] = id; setLearning(null); renderReport(); }
+    e.preventDefault(); return;
+  }
+  if (id === bound.in) { zoomDir = 1; e.preventDefault(); }
+  else if (id === bound.out) { zoomDir = -1; e.preventDefault(); }
+}, true);
+addEventListener('keyup', e => {
+  logKey(e, 'up');
+  const id = keyId(e);
+  if (id === bound.in || id === bound.out) { zoomDir = 0; e.preventDefault(); }
+}, true);
+
+/* ---------- 2. scan ---------- */
+let scanResult = [];
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const stopStream = s => s && s.getTracks().forEach(t => t.stop());
+const range = r => r ? `${r.min}–${r.max}` : 'n/a';
+
+async function scan() {
+  if (stream) stopPreview();
+  $('scanState').textContent = 'asking for permission…';
+  scanResult = [];
+  try {
+    stopStream(await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }));
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    let i = 0;
+    for (const d of devs) {
+      $('scanState').textContent = `reading camera ${++i} of ${devs.length}…`;
+      const row = { label: d.label || '(no label)', id: d.deviceId };
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: d.deviceId } } });
+        const t = s.getVideoTracks()[0];
+        const c = t.getCapabilities ? t.getCapabilities() : {};
+        row.facing = (c.facingMode || []).join(',') || '?';
+        row.size = `${c.width ? c.width.max : '?'}x${c.height ? c.height.max : '?'}`;
+        row.fps = c.frameRate ? c.frameRate.max : '?';
+        row.zoom = c.zoom ? `${c.zoom.min}–${c.zoom.max} (step ${c.zoom.step})` : 'not offered';
+        row.focus = c.focusDistance ? range(c.focusDistance) : 'n/a';
+        stopStream(s);
+      } catch (err) { row.error = err.name + ': ' + err.message; }
+      scanResult.push(row);
+      await wait(350);
+    }
+    $('scanState').textContent = `${devs.length} camera(s) found`;
+    const sel = $('camSel');
+    sel.length = 1;
+    scanResult.forEach(r => { if (!r.error) sel.add(new Option(r.label, r.id)); });
+  } catch (err) {
+    $('scanState').textContent = '';
+    scanResult = [{ label: 'scan failed', error: err.name + ': ' + err.message }];
+  }
+  $('cams').textContent = camsText();
+  renderReport();
+}
+const camsText = () => scanResult.length ? scanResult.map((r, i) =>
+  r.error ? `${i + 1}. ${r.label}\n   ERROR ${r.error}` :
+  `${i + 1}. ${r.label}\n   facing ${r.facing} | max ${r.size} | max ${r.fps} fps\n   zoom ${r.zoom}`).join('\n') : 'not scanned yet';
+$('scan').onclick = scan;
+
+/* ---------- 3. preview + zoom ---------- */
+let stream = null, track = null, zoomCaps = null, zoom = 1, applying = false;
+let frames = 0, fpsStart = 0, measuredFps = 0, previewInfo = '';
+const video = $('v');
+
+async function startPreview() {
+  stopPreview();
+  const [w, h] = $('resSel').value.split('x').map(Number);
+  const fps = Number($('fpsSel').value);
+  const id = $('camSel').value;
+  const vc = { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } };
+  if (id) vc.deviceId = { exact: id }; else vc.facingMode = 'environment';
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: vc, audio: false });
+  } catch (err) {
+    previewInfo = `asked ${w}x${h} @ ${fps}\nERROR ${err.name}: ${err.message}`;
+    $('actual').textContent = previewInfo; renderReport(); return;
+  }
+  track = stream.getVideoTracks()[0];
+  video.srcObject = stream;
+  const c = track.getCapabilities ? track.getCapabilities() : {};
+  zoomCaps = c.zoom || null;
+  zoom = (track.getSettings().zoom) || (zoomCaps ? zoomCaps.min : 1);
+  frames = 0; fpsStart = performance.now(); measuredFps = 0;
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(countFrame);
+  try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch (e) {}
+  updateActual();
+}
+function countFrame() {
+  frames++;
+  const el = performance.now() - fpsStart;
+  if (el > 1000) { measuredFps = (frames * 1000 / el).toFixed(1); frames = 0; fpsStart = performance.now(); updateActual(); }
+  if (stream) video.requestVideoFrameCallback(countFrame);
+}
+function updateActual() {
+  if (!track) return;
+  const s = track.getSettings();
+  previewInfo = `camera: ${track.label}\nasked: ${$('resSel').value} @ ${$('fpsSel').value}\n` +
+    `got: ${s.width}x${s.height} @ ${s.frameRate ? Math.round(s.frameRate) : '?'} (measured ${measuredFps || '…'} fps)\n` +
+    `zoom range: ${zoomCaps ? range(zoomCaps) : 'not offered by this camera'}`;
+  $('actual').textContent = previewInfo;
+  $('hud').textContent = `${s.width}x${s.height}  ${measuredFps || '…'} fps  zoom ${zoom.toFixed(2)}x`;
+  renderReport();
+}
+function stopPreview() {
+  stopStream(stream); stream = null; track = null; zoomCaps = null;
+  video.srcObject = null; $('hud').textContent = 'no preview';
+}
+$('start').onclick = startPreview;
+$('stop').onclick = stopPreview;
+
+function holdBtn(el, dir) {
+  el.addEventListener('pointerdown', e => { e.preventDefault(); zoomDir = dir; });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(n => el.addEventListener(n, () => { zoomDir = 0; }));
+}
+holdBtn($('zIn'), 1); holdBtn($('zOut'), -1);
+
+let lastT = performance.now();
+function tick(t) {
+  const dt = Math.min(0.1, (t - lastT) / 1000); lastT = t;
+  if (zoomDir && track && zoomCaps) {
+    const speed = Number($('speed').value);
+    const next = Math.min(zoomCaps.max, Math.max(zoomCaps.min, zoom * Math.exp(zoomDir * speed * dt)));
+    if (next !== zoom) {
+      zoom = next;
+      if (!applying) {
+        applying = true;
+        track.applyConstraints({ advanced: [{ zoom }] }).catch(() => {}).finally(() => { applying = false; });
+      }
+      $('hud').textContent = $('hud').textContent.replace(/zoom .*/, `zoom ${zoom.toFixed(2)}x`);
+    }
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+$('clean').onclick = () => {
+  const st = $('stage');
+  (st.requestFullscreen ? st.requestFullscreen() : Promise.reject()).catch(() => {});
+};
+$('stage').addEventListener('click', () => { if (document.fullscreenElement) document.exitFullscreen(); });
+
+/* ---------- 4. report ---------- */
+function renderReport() {
+  const keys = Object.entries(keyStats).map(([id, s]) =>
+    `${id}\n   presses ${s.presses}, repeats while held ${s.repeats}, longest hold ${s.maxHeld} ms`).join('\n') || 'no buttons seen';
+  $('report').textContent =
+`BROWSER
+${navigator.userAgent}
+secure context: ${window.isSecureContext}
+
+GRIP BUTTONS
+${keys}
+zoom-in control: ${bound.in || 'not set'}
+zoom-out control: ${bound.out || 'not set'}
+
+CAMERAS
+${camsText()}
+
+PREVIEW
+${previewInfo || 'not started'}`;
+}
+renderReport();
+
+$('copy').onclick = async () => {
+  const text = $('report').textContent;
+  try { await navigator.clipboard.writeText(text); $('copied').textContent = 'copied'; }
+  catch (e) {
+    const r = document.createRange(); r.selectNodeContents($('report'));
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    $('copied').textContent = 'selected: long-press and copy';
+  }
+  setTimeout(() => { $('copied').textContent = ''; }, 3000);
+};
+</script>
+</body>
+</html>
