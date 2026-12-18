@@ -35,7 +35,7 @@ input[type=range]{flex:1;min-width:120px}
 </head>
 <body>
 <main>
-<h1>Camera and grip test</h1>
+<h1>Camera and grip test <span class="tag set" id="ver"></span></h1>
 <p>Quick checks before building the Android app. Open this page over https in Chrome on the phone. Run it once without the glasses and once with them connected.</p>
 <p id="secure" class="warn" hidden>This page is not on https, so the camera sections will not work. The button test still does.</p>
 
@@ -72,7 +72,8 @@ input[type=range]{flex:1;min-width:120px}
 <button class="zoombtn" id="zIn">+</button>
 </div>
 <div class="row"><span>Zoom speed</span><input id="speed" type="range" min="0.2" max="3" step="0.1" value="1"></div>
-<p>Hold − or +, or the grip controls you set in step 1. In clean full screen, tap the picture to leave.</p>
+<div class="row"><span>Grip mode</span><select id="mode"><option value="latch">Push to glide, push again to stop</option><option value="hold">Hold to zoom</option></select></div>
+<p>Hold − or + on screen. With the grip in "push to glide" mode, one push starts a smooth zoom and the next push in either direction stops it. In clean full screen, tap the picture to leave.</p>
 <pre id="actual">preview not started</pre>
 </section>
 
@@ -85,7 +86,9 @@ input[type=range]{flex:1;min-width:120px}
 </main>
 
 <script>
+const VERSION = '1.002';
 const $ = id => document.getElementById(id);
+$('ver').textContent = 'v' + VERSION;
 if (!window.isSecureContext) $('secure').hidden = false;
 
 /* ---------- 1. keys ---------- */
@@ -94,6 +97,7 @@ const logLines = [];
 let learning = null;          // 'in' | 'out' | null
 const bound = { in: null, out: null };
 let zoomDir = 0;
+let lastEvt = 0;
 
 const keyId = e => `key="${e.key}" code="${e.code}" keyCode=${e.keyCode}`;
 
@@ -101,20 +105,21 @@ function logKey(e, type) {
   const id = keyId(e);
   const s = keyStats[id] || (keyStats[id] = { presses: 0, repeats: 0, maxHeld: 0, lastDown: 0 });
   const now = performance.now();
+  const gap = lastEvt ? Math.round(now - lastEvt) : 0; lastEvt = now;
   if (type === 'down') {
     if (e.repeat) s.repeats++;
     else { s.presses++; s.lastDown = now; }
     const last = logLines[logLines.length - 1];
     if (e.repeat && last && last.id === id && last.type === 'repeat') last.n++;
-    else logLines.push({ id, type: e.repeat ? 'repeat' : 'down', n: 1 });
+    else logLines.push({ id, type: e.repeat ? 'repeat' : 'down', n: 1, gap });
   } else {
     const held = s.lastDown ? Math.round(now - s.lastDown) : 0;
     if (held > s.maxHeld) s.maxHeld = held;
-    logLines.push({ id, type: 'up', held });
+    logLines.push({ id, type: 'up', held, gap });
   }
   while (logLines.length > 14) logLines.shift();
   $('keylog').textContent = logLines.map(l =>
-    l.type === 'down' ? `DOWN   ${l.id}` :
+    l.type === 'down' ? `DOWN   ${l.id}  (+${l.gap} ms since last)` :
     l.type === 'repeat' ? `  repeat x${l.n}` :
     `UP     ${l.id}  (held ${l.held} ms)`).join('\n');
   $('keylog').scrollTop = 1e6;
@@ -138,13 +143,16 @@ addEventListener('keydown', e => {
     if (!e.repeat) { bound[learning] = id; setLearning(null); renderReport(); }
     e.preventDefault(); return;
   }
-  if (id === bound.in) { zoomDir = 1; e.preventDefault(); }
-  else if (id === bound.out) { zoomDir = -1; e.preventDefault(); }
+  const dir = id === bound.in ? 1 : id === bound.out ? -1 : 0;
+  if (!dir) return;
+  e.preventDefault();
+  if ($('mode').value === 'latch') { if (!e.repeat) zoomDir = zoomDir ? 0 : dir; }
+  else zoomDir = dir;
 }, true);
 addEventListener('keyup', e => {
   logKey(e, 'up');
   const id = keyId(e);
-  if (id === bound.in || id === bound.out) { zoomDir = 0; e.preventDefault(); }
+  if (id === bound.in || id === bound.out) { if ($('mode').value !== 'latch') zoomDir = 0; e.preventDefault(); }
 }, true);
 
 /* ---------- 2. scan ---------- */
@@ -196,7 +204,7 @@ $('scan').onclick = scan;
 
 /* ---------- 3. preview + zoom ---------- */
 let stream = null, track = null, zoomCaps = null, zoom = 1, applying = false;
-let frames = 0, fpsStart = 0, measuredFps = 0, previewInfo = '';
+let frames = 0, fpsStart = 0, measuredFps = 0, previewInfo = '', gen = 0;
 const video = $('v');
 
 async function startPreview() {
@@ -218,15 +226,17 @@ async function startPreview() {
   zoomCaps = c.zoom || null;
   zoom = (track.getSettings().zoom) || (zoomCaps ? zoomCaps.min : 1);
   frames = 0; fpsStart = performance.now(); measuredFps = 0;
-  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(countFrame);
+  const g = ++gen;
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => countFrame(g));
   try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch (e) {}
   updateActual();
 }
-function countFrame() {
+function countFrame(g) {
+  if (g !== gen) return;
   frames++;
   const el = performance.now() - fpsStart;
   if (el > 1000) { measuredFps = (frames * 1000 / el).toFixed(1); frames = 0; fpsStart = performance.now(); updateActual(); }
-  if (stream) video.requestVideoFrameCallback(countFrame);
+  if (stream) video.requestVideoFrameCallback(() => countFrame(g));
 }
 function updateActual() {
   if (!track) return;
@@ -239,6 +249,7 @@ function updateActual() {
   renderReport();
 }
 function stopPreview() {
+  gen++; zoomDir = 0;
   stopStream(stream); stream = null; track = null; zoomCaps = null;
   video.srcObject = null; $('hud').textContent = 'no preview';
 }
@@ -257,6 +268,7 @@ function tick(t) {
   if (zoomDir && track && zoomCaps) {
     const speed = Number($('speed').value);
     const next = Math.min(zoomCaps.max, Math.max(zoomCaps.min, zoom * Math.exp(zoomDir * speed * dt)));
+    if (next === zoom && $('mode').value === 'latch') zoomDir = 0;
     if (next !== zoom) {
       zoom = next;
       if (!applying) {
@@ -281,7 +293,9 @@ function renderReport() {
   const keys = Object.entries(keyStats).map(([id, s]) =>
     `${id}\n   presses ${s.presses}, repeats while held ${s.repeats}, longest hold ${s.maxHeld} ms`).join('\n') || 'no buttons seen';
   $('report').textContent =
-`BROWSER
+`VERSION ${VERSION}
+
+BROWSER
 ${navigator.userAgent}
 secure context: ${window.isSecureContext}
 
@@ -294,7 +308,8 @@ CAMERAS
 ${camsText()}
 
 PREVIEW
-${previewInfo || 'not started'}`;
+${previewInfo || 'not started'}
+grip mode: ${$('mode').value}`;
 }
 renderReport();
 
